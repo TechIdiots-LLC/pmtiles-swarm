@@ -208,6 +208,28 @@ export function mountDistributed(app, parts) {
     }),
   );
 
+  /** Leaves out the tile a failed shard failed on, and retries the shard. */
+  app.post(
+    '/api/distributed/:id/shards/:index/skip-tile',
+    route(async (req, res) => {
+      if (!distributed) return disabled(res);
+      res.json({
+        job: await distributed.skipTile(req.params.id, req.params.index),
+      });
+    }),
+  );
+
+  /** Gives up on a whole shard: finished, with nothing in it. */
+  app.post(
+    '/api/distributed/:id/shards/:index/skip',
+    route(async (req, res) => {
+      if (!distributed) return disabled(res);
+      res.json({
+        job: await distributed.skipShard(req.params.id, req.params.index),
+      });
+    }),
+  );
+
   app.delete(
     '/api/distributed/:id',
     route(async (req, res) => {
@@ -261,7 +283,11 @@ export function mountDistributed(app, parts) {
     route(async (req, res) => {
       if (!distributed) return disabled(res);
       res.json(
-        distributed.fail(req.params.leaseId, String(req.body?.error ?? '')),
+        distributed.fail(
+          req.params.leaseId,
+          String(req.body?.error ?? ''),
+          req.body?.tileId,
+        ),
       );
     }),
   );

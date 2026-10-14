@@ -10,6 +10,11 @@
   its error — with **Retry** for one and **Retry all** for every one, both while the job is still
   running. They used to wait, unexplained, until everything else was done and the job stalled.
   `GET /api/distributed/:id?state=failed` lists them; `POST …/retry` takes `{shards: [index]}`.
+- **A tile that will not bake can be skipped, rather than holding up a job.** A failure now names
+  the tile it happened on, and **Skip tile** leaves that one tile out and retries the rest of its
+  shard — the skip travels with each lease, so running workers honour it. **Skip shard** gives up
+  on a whole shard so the job can finish without it. The job card lists what was left out, and a
+  skipped shard can be put back. `POST /api/distributed/:id/shards/:index/skip-tile` and `…/skip`.
 
 ### 🐞 Bug fixes
 - _...Add new stuff here..._

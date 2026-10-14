@@ -341,6 +341,49 @@ describe('a sharded bake put back together', () => {
     assert.equal(assembled.header.maxZoom, whole.header.maxZoom);
   });
 
+  it('names the tile a merge failed on', async () => {
+    const source = await sourceOf(PLANET);
+    const bad = zxyToTileId(3, 2, 5);
+    await assert.rejects(
+      bakeStack({
+        sources: [source],
+        workDir: await scratch(),
+        destination: path.join(await scratch(), 'fails.pmtiles'),
+        revision: 'fails',
+        mergeTile: async (z, x, y) => {
+          if (zxyToTileId(z, x, y) === bad) throw new Error('corrupt source');
+          return Buffer.from('ok');
+        },
+        header: { format: 'png' },
+      }),
+      (error) =>
+        error.tileId === bad &&
+        /^tile 3\/2\/5: corrupt source/.test(error.message),
+    );
+  });
+
+  it('leaves out the tiles it is told to skip', async () => {
+    const source = await sourceOf(PLANET);
+    const bad = zxyToTileId(3, 2, 5);
+    const destination = path.join(await scratch(), 'skips.pmtiles');
+    const result = await bakeStack({
+      sources: [source],
+      workDir: await scratch(),
+      destination,
+      revision: 'skips',
+      mergeTile: async (z, x, y) => {
+        if (zxyToTileId(z, x, y) === bad) throw new Error('corrupt source');
+        return Buffer.from('ok');
+      },
+      header: { format: 'png' },
+      skipTiles: [bad],
+    });
+    assert.equal(result.written, PLANET.length - 1);
+    const { tiles } = await readBack(destination, [bad, bad + 1]);
+    assert.equal(tiles.has(bad), false);
+    assert.equal(tiles.get(bad + 1), 'ok');
+  });
+
   it('says a shard with nothing in it is empty rather than failing', async () => {
     const source = await sourceOf([22, 33]);
     const result = await bakeStack({

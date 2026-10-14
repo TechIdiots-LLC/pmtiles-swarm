@@ -604,8 +604,13 @@ export async function bakeStack(options) {
     // one shard of a distributed bake: a run of ids over open ocean, masked
     // out by the recipe, is a shard with nothing in it and nothing wrong.
     allowEmpty = false,
+    // Tile ids to leave out, as though no source covered them. What somebody
+    // chose after a tile failed on every attempt: the archive goes without
+    // that one tile rather than the job going without an archive.
+    skipTiles = null,
   } = options;
   const batchSize = Math.max(1, Math.floor(concurrency));
+  const skipping = skipTiles ? new Set(skipTiles.map(Number)) : null;
 
   if (!sources?.length) throw new Error('a bake needs at least one source');
   await fs.mkdir(workDir, { recursive: true });
@@ -697,7 +702,23 @@ export async function bakeStack(options) {
       const merged = await Promise.all(
         batch.map(async (tileId) => {
           const [z, x, y] = tileIdToZxy(tileId);
-          return { tileId, z, x, y, data: await mergeTile(z, x, y) };
+          if (skipping?.has(tileId)) return { tileId, z, x, y, data: null };
+          try {
+            return { tileId, z, x, y, data: await mergeTile(z, x, y) };
+          } catch (error) {
+            // Said with the tile it happened on. A shard is thousands of
+            // tiles, and one that fails without saying which leaves nothing
+            // to do about it but give up on all of them.
+            if (error?.name === 'AbortError' || error?.tileId !== undefined) {
+              throw error;
+            }
+            const named = new Error(`tile ${z}/${x}/${y}: ${error.message}`, {
+              cause: error,
+            });
+            named.tileId = tileId;
+            named.status = error.status;
+            throw named;
+          }
         }),
       );
 

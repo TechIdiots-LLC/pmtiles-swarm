@@ -10105,7 +10105,17 @@ Every piece is hashed against the ` +
           planning: 'Reading the sources to cut it into shards…',
           running: `${job.shards.done.toLocaleString()} of ${job.shardCount.toLocaleString()} shards done
                     &middot; ${job.shards.leased} being worked on by ${job.workers} worker${job.workers === 1 ? '' : 's'}
-                    ${job.shards.failed ? `&middot; <button type="button" class="bad" data-distributed-failures="${id}" title="List the shards that failed on every attempt, with why, and retry them.">${job.shards.failed} given up on</button>` : ''}
+                    ${job.shards.failed ? `&middot; <button type="button" class="bad" data-distributed-failures="${id}" title="List the shards that failed on every attempt, with why, and retry or skip them.">${job.shards.failed} given up on</button>` : ''}
+                    ${
+                      job.shards.skipped || job.skippedTiles
+                        ? `&middot; <button type="button" data-distributed-failures="${id}" title="What has been left out of the archive, and a way to put it back.">${[
+                            job.skippedTiles ? `${job.skippedTiles} tile${job.skippedTiles === 1 ? '' : 's'}` : '',
+                            job.shards.skipped ? `${job.shards.skipped} shard${job.shards.skipped === 1 ? '' : 's'}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' and ')} skipped</button>`
+                        : ''
+                    }
                     ${job.tilesPerSecond ? `&middot; ${job.tilesPerSecond.toLocaleString()} tiles/s` : ''}
                     ${job.etaSeconds !== null ? `&middot; about ${duration(job.etaSeconds * 1000)} left` : ''}
                     ${job.shards.leased === 0 && job.shards.pending > 0 && !job.local ? '&middot; <b>waiting for a worker</b> — add one under Settings → Workers' : ''}`,
@@ -10116,7 +10126,8 @@ Every piece is hashed against the ` +
           done: `Done: <code>${escapeHtml(job.filename)}</code>${
             job.infoHash ? ` &middot; <code>${escapeHtml(job.infoHash.slice(0, 12))}…</code>` : ''
           }`,
-          stalled: `<span class="bad">${escapeHtml(job.error ?? 'Some shards failed.')}</span> What was done is kept.`,
+          stalled: `<span class="bad">${escapeHtml(job.error ?? 'Some shards failed.')}</span> What was done is kept.
+                    <button type="button" data-distributed-failures="${id}">Show the ${job.shards.failed} failed</button>`,
           cancelled: 'Stopped. What was done is kept; Resume hands out only what is missing.',
           failed: `<span class="bad">Failed: ${escapeHtml(job.error ?? 'unknown')}</span>`,
         }[job.phase] ?? escapeHtml(job.phase);
@@ -10185,19 +10196,23 @@ Every piece is hashed against the ` +
        * @returns {string} - HTML.
        */
       const renderFailures = (job) => {
-        const shards = failuresOf.get(job.id);
-        if (!shards) return '<p class="sub">Loading the failures…</p>';
-        if (!shards.length) {
-          return '<p class="sub">Nothing has failed on every attempt.</p>';
+        const found = failuresOf.get(job.id);
+        if (!found) return '<p class="sub">Loading the failures…</p>';
+        const failed = found.shards.filter((shard) => shard.state === 'failed');
+        const skipped = found.shards.filter((shard) => shard.state === 'skipped');
+        if (!failed.length && !skipped.length && !found.skipTiles.length) {
+          return '<p class="sub">Nothing has failed on every attempt, and nothing is skipped.</p>';
         }
         const id = escapeHtml(job.id);
         const zooms = ([a, b]) => (a === b ? `z${a}` : `z${a}–z${b}`);
-        return `
+        const failedTable = !failed.length
+          ? ''
+          : `
           <div style="overflow-x:auto; margin-top:0.6rem">
             <table>
               <thead><tr><th>Shard</th><th>Zooms</th><th>Tiles</th><th>Attempts</th><th>Last worker</th><th>Why</th><th></th></tr></thead>
               <tbody>
-                ${shards
+                ${failed
                   .map(
                     (shard) => `
                       <tr>
@@ -10207,7 +10222,17 @@ Every piece is hashed against the ` +
                         <td class="sub">${shard.attempts}</td>
                         <td class="sub">${escapeHtml(shard.worker ?? '')}</td>
                         <td class="bad" style="max-width:32rem; word-break:break-word">${escapeHtml(shard.error ?? '')}</td>
-                        <td><button type="button" data-shard-retry="${shard.index}" data-job="${id}">Retry</button></td>
+                        <td style="white-space:nowrap">
+                          <button type="button" data-shard-retry="${shard.index}" data-job="${id}">Retry</button>
+                          ${
+                            shard.failedTileZxy
+                              ? `<button type="button" data-shard-skip-tile="${shard.index}" data-job="${id}"
+                                         title="Leave tile ${escapeHtml(shard.failedTileZxy)} out of the archive and retry the rest of this shard. A map draws its parent there.">Skip tile ${escapeHtml(shard.failedTileZxy)}</button>`
+                              : ''
+                          }
+                          <button type="button" class="danger" data-shard-skip="${shard.index}" data-job="${id}"
+                                  title="Give up on this shard: the job can finish, without its ${shard.tiles.toLocaleString()} tiles.">Skip shard</button>
+                        </td>
                       </tr>`,
                   )
                   .join('')}
@@ -10215,13 +10240,39 @@ Every piece is hashed against the ` +
             </table>
           </div>
           <div class="bar" style="margin-top:0.4rem">
-            <button type="button" data-distributed-retry="${id}">Retry all ${shards.length} failed</button>
+            <button type="button" data-distributed-retry="${id}">Retry all ${failed.length} failed</button>
             <span class="sub">Back in the queue with their attempts reset; the job carries on meanwhile.</span>
           </div>`;
+        const skippedList =
+          !skipped.length && !found.skipTiles.length
+            ? ''
+            : `
+          <div style="margin-top:0.6rem">
+            <b>Left out of the archive</b>
+            <div class="sub">A map client draws the parent tile where these are missing.</div>
+            ${
+              found.skipTiles.length
+                ? `<div class="sub" style="margin-top:0.3rem">Tiles: ${found.skipTiles
+                    .map((zxy) => `<code>${escapeHtml(zxy)}</code>`)
+                    .join(' ')}</div>`
+                : ''
+            }
+            ${skipped
+              .map(
+                (shard) => `
+                  <div class="bar" style="margin-top:0.3rem">
+                    <span class="sub">Shard ${shard.index} · ${zooms(shard.zooms)} · ${shard.tiles.toLocaleString()} tiles</span>
+                    <button type="button" data-shard-retry="${shard.index}" data-job="${id}"
+                            title="Put this shard back in the queue.">Bake it after all</button>
+                  </div>`,
+              )
+              .join('')}
+          </div>`;
+        return failedTable + skippedList;
       };
 
       /**
-       * Fetches the failed shards of every job whose list is open.
+       * Fetches the failed and skipped shards of every job whose list is open.
        * @returns {Promise<void>} - Resolves once fetched.
        */
       const refreshFailures = async () => {
@@ -10229,9 +10280,9 @@ Every piece is hashed against the ` +
           [...failuresOpen].map(async (jobId) => {
             try {
               const { job } = await api(
-                `/api/distributed/${encodeURIComponent(jobId)}?state=failed`,
+                `/api/distributed/${encodeURIComponent(jobId)}?state=failed,skipped`,
               );
-              failuresOf.set(jobId, job.shards);
+              failuresOf.set(jobId, { shards: job.shards, skipTiles: job.skipTiles ?? [] });
             } catch {
               failuresOpen.delete(jobId);
               failuresOf.delete(jobId);
@@ -10272,7 +10323,36 @@ Every piece is hashed against the ` +
       $('distributed-list').addEventListener('click', async (event) => {
         const { distributedStop, distributedRetry, distributedDiscard, distributedEdit } =
           event.target.dataset;
-        const { distributedFailures, shardRetry } = event.target.dataset;
+        const { distributedFailures, shardRetry, shardSkip, shardSkipTile } =
+          event.target.dataset;
+        if (shardSkip !== undefined || shardSkipTile !== undefined) {
+          const index = shardSkip ?? shardSkipTile;
+          const whole = shardSkip !== undefined;
+          if (
+            whole &&
+            !confirm(
+              `Give up on shard ${index}? The job can then finish, but every tile in it will be missing from the archive.`,
+            )
+          ) {
+            return;
+          }
+          try {
+            await api(
+              `/api/distributed/${encodeURIComponent(event.target.dataset.job)}/shards/${index}/${whole ? 'skip' : 'skip-tile'}`,
+              { method: 'POST' },
+            );
+            toast(
+              whole
+                ? `Shard ${index} skipped`
+                : `Tile left out; shard ${index} is back in the queue without it`,
+            );
+          } catch (error) {
+            toast(error.message);
+          }
+          distributedLastDrawn = null;
+          loadDistributed().catch(() => {});
+          return;
+        }
         if (distributedFailures !== undefined) {
           if (failuresOpen.has(distributedFailures)) {
             failuresOpen.delete(distributedFailures);

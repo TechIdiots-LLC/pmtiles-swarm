@@ -167,6 +167,15 @@ A few things follow from that:
   every one of them, with their attempts reset — while the job is still
   running, so a failure that was a passing one need not wait for the end.
   A shard that fails everywhere is usually a source that cannot be read.
+- **A tile that will not bake can be left out.** An error names the tile it
+  happened on (`tile 14/8612/5741: …`), and **Skip tile** leaves that one tile
+  out of the archive and retries the rest of its shard; the skip goes out with
+  each lease, so workers already running honour it. **Skip shard** is the last
+  resort for a shard that will not bake at all: it counts as finished with
+  nothing in it, and the job can complete. Either way the archive is missing
+  what was skipped — a map draws the parent tile there, since a baked archive
+  is sparse — and the job card says so, with the tiles and shards listed and a
+  way to put a skipped shard back.
 - **A worker that cannot do a job at all** — no codec, say — hands the shard
   back without it counting as an attempt, and is not offered that job again.
 - **Stopping a job** keeps every finished shard on disk. **Resume** carries on;
