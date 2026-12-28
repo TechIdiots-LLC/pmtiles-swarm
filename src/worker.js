@@ -275,6 +275,8 @@ export class Worker {
         header: job.task.header,
         concurrency,
         allowEmpty: true,
+        // Tiles in this shard somebody chose to leave out.
+        skipTiles: lease.skipTiles ?? null,
         onProgress: ({ written, skipped }) => {
           progress = { written, skipped };
         },
@@ -309,7 +311,8 @@ export class Worker {
         await this.#request(
           'POST',
           `/api/workers/leases/${lease.leaseId}/fail`,
-          { error: error.message },
+          // Which tile, where the bake knows, so it can be skipped alone.
+          { error: error.message, tileId: error.tileId },
         ).catch(() => {});
         await fs.promises.rm(dir, { recursive: true, force: true });
       }

@@ -24,6 +24,8 @@ import {
   planShards,
 } from './bake-shards.js';
 import { scanEntries } from './pmtiles-scan.js';
+import { zoomOf } from './pmtiles-write.js';
+import { tileIdToZxy } from 'pmtiles';
 import { isS3Url } from './s3-source.js';
 import { outputFormat, outputSize } from './stack-tile.js';
 import { stackCoverage, stackEncoding } from './stacks.js';
@@ -333,25 +335,115 @@ export class DistributedBakes {
   /**
    * One job, with its shards.
    * @param {string} id - Which job.
+   * @param {object} [options] - `state` to list only shards in that state.
    * @returns {object|null} - The job, or null.
    */
-  get(id) {
+  get(id, options = {}) {
     const job = this.#jobs.get(id);
     if (!job) return null;
+    // Narrowed where asked: a planet job is tens of thousands of shards, and
+    // the console wants the handful that failed, not all of them.
+    const wanted = options.state
+      ? new Set(String(options.state).split(','))
+      : null;
+    const shards = wanted
+      ? job.shards.filter((shard) => wanted.has(shard.state))
+      : job.shards;
     return {
       ...this.#describe(job),
-      shards: job.shards.map((shard) => ({
+      shards: shards.map((shard) => ({
         index: shard.index,
         from: shard.from,
         to: shard.to,
+        // Which zooms the run covers, so a failure can be read as "z14
+        // around here" rather than as two tile ids.
+        zooms: [zoomOf(shard.from), zoomOf(Math.max(shard.from, shard.to - 1))],
         tiles: shard.tiles,
         state: shard.state,
         attempts: shard.attempts,
         written: shard.written ?? 0,
-        worker: shard.lease?.workerName ?? shard.doneBy ?? null,
+        worker:
+          shard.lease?.workerName ?? shard.doneBy ?? shard.lastWorker ?? null,
         error: shard.error ?? null,
+        // The tile it failed on, where known, as an id and as z/x/y.
+        failedTile: shard.failedTile ?? null,
+        failedTileZxy:
+          shard.failedTile === null || shard.failedTile === undefined
+            ? null
+            : tileIdToZxy(shard.failedTile).join('/'),
       })),
+      // Every tile left out of the archive, as z/x/y.
+      skipTiles: (job.skipTiles ?? []).map((id) => tileIdToZxy(id).join('/')),
     };
+  }
+
+  /**
+   * Leaves one tile out of a job, and tries its shard again without it.
+   *
+   * For a tile that fails on every attempt: the archive goes without that one
+   * tile -- a client draws its parent there, since a baked archive is sparse
+   * -- rather than the job going without an archive. The tile is named by the
+   * shard that failed on it, which is the only place one is known.
+   * @param {string} id - Which job.
+   * @param {number} index - The shard that failed on it.
+   * @returns {Promise<object>} - The job.
+   */
+  async skipTile(id, index) {
+    const job = this.#jobs.get(id);
+    if (!job) throw failure('no such job', 404);
+    const shard = job.shards[Number(index)];
+    if (!shard) throw failure('no such shard', 404);
+    if (shard.failedTile === null || shard.failedTile === undefined) {
+      throw failure(
+        'that shard did not say which tile it failed on; skip the shard instead',
+        409,
+      );
+    }
+    const skipped = new Set(job.skipTiles ?? []);
+    skipped.add(shard.failedTile);
+    job.skipTiles = [...skipped].sort((a, b) => a - b);
+    shard.failedTile = null;
+    if (shard.state === 'failed') {
+      shard.state = 'pending';
+      shard.attempts = 0;
+      shard.error = null;
+    }
+    if (['stalled', 'cancelled', 'failed'].includes(job.phase)) {
+      job.phase = 'running';
+      job.finishedAt = null;
+      job.error = null;
+    }
+    await this.#save(job, { now: true });
+    return this.#describe(job);
+  }
+
+  /**
+   * Gives up on a whole shard: finished, with nothing in it.
+   *
+   * The last resort, for a shard that will not bake at all. Every tile in it is
+   * missing from the archive, which the job says rather than hides. Retrying
+   * the shard by name puts it back.
+   * @param {string} id - Which job.
+   * @param {number} index - Which shard.
+   * @returns {Promise<object>} - The job.
+   */
+  async skipShard(id, index) {
+    const job = this.#jobs.get(id);
+    if (!job) throw failure('no such job', 404);
+    const shard = job.shards[Number(index)];
+    if (!shard) throw failure('no such shard', 404);
+    if (shard.state === 'done') throw failure('that shard is done', 409);
+    if (shard.lease) this.#leases.delete(shard.lease.id);
+    shard.lease = null;
+    shard.state = 'skipped';
+    shard.fragment = null;
+    if (job.phase === 'stalled') {
+      job.phase = 'running';
+      job.error = null;
+    }
+    this.#maybeFinish(job);
+    await this.#save(job, { now: true });
+    return this.#describe(job);
   }
 
   /**
@@ -645,9 +737,10 @@ export class DistributedBakes {
    * failed: everything already done is kept, and only what is missing is
    * handed out again.
    * @param {string} id - Which job.
+   * @param {object} [options] - `shards`, indexes to retry; all failed ones without it.
    * @returns {Promise<object>} - The job.
    */
-  async retry(id) {
+  async retry(id, options = {}) {
     const job = this.#jobs.get(id);
     if (!job) throw failure('no such job', 404);
     if (job.phase === 'done') throw failure('that job is finished', 409);
@@ -655,8 +748,16 @@ export class DistributedBakes {
       throw failure(`that job is ${job.phase}`, 409);
     }
 
+    // Only these, where a list is given: retrying one shard to see whether
+    // its failure was a passing one, without touching the rest.
+    const only = Array.isArray(options.shards)
+      ? new Set(options.shards.map(Number))
+      : null;
     for (const shard of job.shards) {
-      if (shard.state === 'failed') {
+      if (only && !only.has(shard.index)) continue;
+      // A skipped shard comes back only when named: retrying "all failed"
+      // should not quietly undo a decision somebody made.
+      if (shard.state === 'failed' || (only && shard.state === 'skipped')) {
         shard.state = 'pending';
         shard.attempts = 0;
         shard.error = null;
@@ -764,6 +865,11 @@ export class DistributedBakes {
         revision: job.revision,
         // The cap the console set for this worker, if any.
         concurrency: this.#limits.get(worker.id)?.concurrency ?? null,
+        // Tiles in this shard somebody chose to leave out. With the lease
+        // rather than the task, which a worker fetches once per job.
+        skipTiles: (job.skipTiles ?? []).filter(
+          (id) => id >= shard.from && id < shard.to,
+        ),
         shard: {
           index: shard.index,
           from: shard.from,
@@ -1000,11 +1106,12 @@ export class DistributedBakes {
    * A worker saying it could not do a shard.
    * @param {string} leaseId - The lease.
    * @param {string} message - Why.
+   * @param {number} [tileId] - The tile it failed on, where the bake could say.
    * @returns {object} - `{requeued}`.
    */
-  fail(leaseId, message) {
+  fail(leaseId, message, tileId) {
     const { job, shard } = this.#leased(leaseId);
-    const requeued = this.#fail(job, shard, leaseId, message);
+    const requeued = this.#fail(job, shard, leaseId, message, tileId);
     this.#save(job);
     return { requeued };
   }
@@ -1214,6 +1321,7 @@ export class DistributedBakes {
         concurrency,
         pauseMs: this.#config.stacks?.bakePauseMs ?? 0,
         allowEmpty: true,
+        skipTiles: lease.skipTiles ?? null,
         onProgress: ({ written, skipped }) => {
           progress = { written, skipped };
         },
@@ -1229,7 +1337,7 @@ export class DistributedBakes {
       // or nobody's.
       if (!lost && !signal.aborted) {
         try {
-          this.fail(lease.leaseId, error.message);
+          this.fail(lease.leaseId, error.message, error.tileId);
         } catch {
           // The lease went while this was failing; nothing left to report.
         }
@@ -1266,12 +1374,18 @@ export class DistributedBakes {
     return { job, shard };
   }
 
-  #fail(job, shard, leaseId, message) {
+  #fail(job, shard, leaseId, message, tileId) {
     const { maxAttempts } = this.#settings();
     this.#leases.delete(leaseId);
     const worker = this.#workers.get(shard.lease?.workerId ?? '');
     if (worker) worker.lease = null;
     shard.error = String(message ?? 'failed').slice(0, 500);
+    // The tile it failed on, where the bake could say -- inside this shard,
+    // or it is not this shard's to skip.
+    const id = Number(tileId);
+    shard.failedTile =
+      Number.isSafeInteger(id) && id >= shard.from && id < shard.to ? id : null;
+    shard.lastWorker = shard.lease?.workerName ?? shard.lastWorker ?? null;
     const requeued = (shard.attempts ?? 0) < maxAttempts;
     this.#release(shard, requeued ? 'pending' : 'failed');
     this.#maybeFinish(job);
@@ -1312,6 +1426,7 @@ export class DistributedBakes {
           worker.lease = null;
         }
         shard.error = `the lease held by ${shard.lease.workerName} lapsed`;
+        shard.lastWorker = shard.lease.workerName;
         this.#release(
           shard,
           shard.attempts < maxAttempts ? 'pending' : 'failed',
@@ -1596,12 +1711,14 @@ export class DistributedBakes {
    * @returns {object} - Counts, rate and estimate rather than every shard.
    */
   #describe(job) {
-    const counts = { pending: 0, leased: 0, done: 0, failed: 0 };
+    const counts = { pending: 0, leased: 0, done: 0, failed: 0, skipped: 0 };
     let tilesDone = 0;
+    let tilesSkipped = 0;
     let inFlight = 0;
     for (const shard of job.shards) {
       counts[shard.state] = (counts[shard.state] ?? 0) + 1;
       if (shard.state === 'done') tilesDone += shard.tiles;
+      if (shard.state === 'skipped') tilesSkipped += shard.tiles;
       if (shard.state === 'leased') {
         inFlight += Math.min(
           shard.tiles,
@@ -1619,7 +1736,10 @@ export class DistributedBakes {
     const rate = span
       ? job.recent.reduce((sum, one) => sum + one.tiles, 0) / (span / 1000)
       : 0;
-    const remaining = Math.max(0, job.tiles - tilesDone - inFlight);
+    const remaining = Math.max(
+      0,
+      job.tiles - tilesDone - tilesSkipped - inFlight,
+    );
 
     return {
       id: job.id,
@@ -1632,6 +1752,9 @@ export class DistributedBakes {
       remote: job.remote !== false,
       tilesPerShard: job.tilesPerShard,
       localError: job.localError ?? null,
+      // What the archive will be missing, by somebody's choice.
+      skippedTiles: (job.skipTiles ?? []).length,
+      tilesInSkippedShards: tilesSkipped,
       archiveName: job.archiveName,
       filename: job.filename,
       selection: job.selection,

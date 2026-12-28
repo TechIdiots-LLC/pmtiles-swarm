@@ -967,6 +967,126 @@ describe('leasing shards', () => {
     }
   });
 
+  it('skips a tile or a whole shard, and finishes without them', async () => {
+    const { node, job } = await planned({ maxAttempts: 1 });
+    try {
+      // Shard 0 fails on one tile and says which.
+      const first = node.distributed.lease({ workerId: 'a', name: 'box-a' });
+      const badTile = first.shard.from + 1;
+      node.distributed.fail(first.leaseId, 'corrupt source', badTile);
+      const failed = node.distributed.get(job.id, { state: 'failed' })
+        .shards[0];
+      assert.equal(failed.failedTile, badTile);
+      assert.equal(failed.failedTileZxy, tileIdToZxy(badTile).join('/'));
+
+      // Skipping the tile puts the shard back, and its next lease says to
+      // leave the tile out.
+      await node.distributed.skipTile(job.id, first.shard.index);
+      const again = node.distributed.lease({ workerId: 'a' });
+      assert.equal(again.shard.index, first.shard.index);
+      assert.deepEqual(again.skipTiles, [badTile]);
+
+      // The next shard will not bake at all, and is given up on whole. Shard
+      // 0 is still out on lease, so this is a different one.
+      const second = node.distributed.lease({ workerId: 'b' });
+      assert.notEqual(second.shard.index, first.shard.index);
+      node.distributed.fail(second.leaseId, 'out of memory');
+      // A worker that cannot do the job hands shard 0 back; it is not given
+      // to that worker again, so this node will take it.
+      node.distributed.giveBack(again.leaseId, 'test');
+      await node.distributed.skipShard(job.id, second.shard.index);
+      const skipped = node.distributed.get(job.id, { state: 'skipped' }).shards;
+      assert.deepEqual(
+        skipped.map((shard) => shard.index),
+        [second.shard.index],
+      );
+
+      // This node bakes the rest, leaving out what was skipped.
+      await node.distributed.updateJob(job.id, { local: true, remote: false });
+      await until(node.distributed, job.id, ['done']);
+      // The summary the job card reads says what the archive is missing.
+      const summary = node.distributed.list().find((one) => one.id === job.id);
+      assert.equal(summary.skippedTiles, 1);
+      assert.equal(summary.shards.skipped, 1);
+      assert.equal(summary.tilesInSkippedShards, second.shard.tiles);
+      const baked = await contents(node.imported[0].file);
+      assert.equal(baked.has(badTile), false, 'the skipped tile is missing');
+      for (let id = second.shard.from; id < second.shard.to; id += 1) {
+        assert.equal(baked.has(id), false, 'the skipped shard is missing');
+      }
+      assert.equal(
+        baked.size,
+        PLANET.length - 1 - second.shard.tiles,
+        'and nothing else is',
+      );
+    } finally {
+      await node.close();
+    }
+  });
+
+  it('puts a skipped shard back when it is retried by name', async () => {
+    const { node, job } = await planned({ maxAttempts: 1 });
+    try {
+      const lease = node.distributed.lease({ workerId: 'a' });
+      node.distributed.fail(lease.leaseId, 'nope');
+      await node.distributed.skipShard(job.id, lease.shard.index);
+      // Retrying "all failed" leaves a decision to skip alone.
+      await node.distributed.retry(job.id);
+      assert.equal(
+        node.distributed.get(job.id).shards[lease.shard.index].state,
+        'skipped',
+      );
+      await node.distributed.retry(job.id, { shards: [lease.shard.index] });
+      assert.equal(
+        node.distributed.get(job.id).shards[lease.shard.index].state,
+        'pending',
+      );
+    } finally {
+      await node.close();
+    }
+  });
+
+  it('lists what failed and why, and retries one shard while the job runs', async () => {
+    const { node, job } = await planned({ maxAttempts: 1 });
+    try {
+      const one = node.distributed.lease({ workerId: 'a', name: 'box-a' });
+      node.distributed.fail(one.leaseId, 'cannot read source 3');
+      const two = node.distributed.lease({ workerId: 'b', name: 'box-b' });
+      node.distributed.fail(two.leaseId, 'out of memory');
+
+      // Only the failed ones, with where they are and who failed them last.
+      const failed = node.distributed.get(job.id, { state: 'failed' }).shards;
+      assert.deepEqual(
+        failed.map((shard) => [shard.index, shard.worker, shard.error]),
+        [
+          [one.shard.index, 'box-a', 'cannot read source 3'],
+          [two.shard.index, 'box-b', 'out of memory'],
+        ],
+      );
+      assert.equal(failed[0].zooms.length, 2);
+      assert.ok(failed[0].zooms[0] <= failed[0].zooms[1]);
+
+      // One retried, mid-run: back in the queue, the other left alone.
+      const after = await node.distributed.retry(job.id, {
+        shards: [two.shard.index],
+      });
+      assert.equal(after.phase, 'running');
+      const states = node.distributed.get(job.id).shards;
+      assert.equal(states[two.shard.index].state, 'pending');
+      assert.equal(states[two.shard.index].attempts, 0);
+      assert.equal(states[one.shard.index].state, 'failed');
+
+      // And then all of them.
+      await node.distributed.retry(job.id);
+      assert.deepEqual(
+        node.distributed.get(job.id, { state: 'failed' }).shards,
+        [],
+      );
+    } finally {
+      await node.close();
+    }
+  });
+
   it('gives up on a shard after its attempts, and retries it on request', async () => {
     const { node, job } = await planned({ maxAttempts: 2 });
     try {

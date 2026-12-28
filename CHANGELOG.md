@@ -5,6 +5,16 @@
 - **The Docker image is `techidiotsllc/pmtiles-swarm`.** Images are pushed there, and the
   docs, the compose file and the Docker worker command in Settings → Workers use that name.
   Nothing was published under the earlier `wifidb/pmtiles-swarm` name.
+- **The shards a job gave up on are listed, and can be retried at once.** The "given up on" count
+  on a shared-out job opens a list of them — zooms, attempts, the worker that last had each, and
+  its error — with **Retry** for one and **Retry all** for every one, both while the job is still
+  running. They used to wait, unexplained, until everything else was done and the job stalled.
+  `GET /api/distributed/:id?state=failed` lists them; `POST …/retry` takes `{shards: [index]}`.
+- **A tile that will not bake can be skipped, rather than holding up a job.** A failure now names
+  the tile it happened on, and **Skip tile** leaves that one tile out and retries the rest of its
+  shard — the skip travels with each lease, so running workers honour it. **Skip shard** gives up
+  on a whole shard so the job can finish without it. The job card lists what was left out, and a
+  skipped shard can be put back. `POST /api/distributed/:id/shards/:index/skip-tile` and `…/skip`.
 
 ### 🐞 Bug fixes
 - **A node could kill its own sidecar as it started, and stay down.** The check for a sidecar left

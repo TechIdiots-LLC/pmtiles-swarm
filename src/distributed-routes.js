@@ -152,7 +152,11 @@ export function mountDistributed(app, parts) {
   app.get(
     '/api/distributed/:id',
     route(async (req, res) => {
-      const job = distributed?.get(req.params.id);
+      // `?state=failed` narrows the shard list to what the console shows.
+      const job = distributed?.get(req.params.id, {
+        state:
+          typeof req.query.state === 'string' ? req.query.state : undefined,
+      });
       if (!job) return res.status(404).json({ error: 'no such job' });
       res.json({ job });
     }),
@@ -194,7 +198,35 @@ export function mountDistributed(app, parts) {
     '/api/distributed/:id/retry',
     route(async (req, res) => {
       if (!distributed) return disabled(res);
-      res.json({ job: await distributed.retry(req.params.id) });
+      // `{shards: [index, …]}` retries only those; nothing retries every
+      // failed shard.
+      res.json({
+        job: await distributed.retry(req.params.id, {
+          shards: req.body?.shards,
+        }),
+      });
+    }),
+  );
+
+  /** Leaves out the tile a failed shard failed on, and retries the shard. */
+  app.post(
+    '/api/distributed/:id/shards/:index/skip-tile',
+    route(async (req, res) => {
+      if (!distributed) return disabled(res);
+      res.json({
+        job: await distributed.skipTile(req.params.id, req.params.index),
+      });
+    }),
+  );
+
+  /** Gives up on a whole shard: finished, with nothing in it. */
+  app.post(
+    '/api/distributed/:id/shards/:index/skip',
+    route(async (req, res) => {
+      if (!distributed) return disabled(res);
+      res.json({
+        job: await distributed.skipShard(req.params.id, req.params.index),
+      });
     }),
   );
 
@@ -251,7 +283,11 @@ export function mountDistributed(app, parts) {
     route(async (req, res) => {
       if (!distributed) return disabled(res);
       res.json(
-        distributed.fail(req.params.leaseId, String(req.body?.error ?? '')),
+        distributed.fail(
+          req.params.leaseId,
+          String(req.body?.error ?? ''),
+          req.body?.tileId,
+        ),
       );
     }),
   );
