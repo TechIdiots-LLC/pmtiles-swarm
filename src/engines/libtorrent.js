@@ -240,12 +240,25 @@ export class LibtorrentEngine {
   connect() {
     if (this.#ready) return this.#ready;
 
-    this.#ready = new Promise((resolve, reject) => {
-      const script = this.#options.script ?? resolveSidecar();
-      // Before the spawn, not after: a sidecar from a previous run holds the
-      // port this one is about to ask for.
-      const reaped = reapStaleSidecar(this.#options.resumeDir);
+    // The reap is finished before the spawn. After a reboot the new sidecar can
+    // be given the pid the last one recorded, and a reap still running then
+    // takes it for the orphan and kills it.
+    this.#ready = reapStaleSidecar(this.#options.resumeDir).then(() =>
+      this.#start(),
+    );
+    return this.#ready;
+  }
 
+  /**
+   * Spawns the sidecar.
+   * @returns {Promise<void>} - Resolves once it reports readiness.
+   */
+  #start() {
+    if (this.#stopping) {
+      return Promise.reject(new Error('libtorrent sidecar is not running'));
+    }
+    return new Promise((resolve, reject) => {
+      const script = this.#options.script ?? resolveSidecar();
       const child = spawn(this.#options.python, [script], {
         stdio: ['pipe', 'pipe', 'pipe'],
         env: {
@@ -268,7 +281,7 @@ export class LibtorrentEngine {
         },
       });
       this.#child = child;
-      reaped.then(() => rememberSidecarPid(this.#options.resumeDir, child.pid));
+      rememberSidecarPid(this.#options.resumeDir, child.pid);
 
       // Nothing of the last sidecar's is carried into this one. Being killed
       // does not wait for a newline, so a sidecar that died partway through a
@@ -450,8 +463,6 @@ export class LibtorrentEngine {
         reject(error);
       });
     });
-
-    return this.#ready;
   }
 
   /**
