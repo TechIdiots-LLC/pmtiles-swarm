@@ -17,7 +17,11 @@
   skipped shard can be put back. `POST /api/distributed/:id/shards/:index/skip-tile` and `…/skip`.
 
 ### 🐞 Bug fixes
-- _...Add new stuff here..._
+- **A node could kill its own sidecar as it started, and stay down.** The check for a sidecar left
+  by the last run went on while the new one was starting. After a reboot the new one can be given
+  the pid the old one recorded, and it was then killed as the leftover. `/health` answered 503 with
+  `libtorrent sidecar killed by SIGKILL` until the service was restarted. The check now finishes
+  first.
 
 ## 0.107.2
 ### ✨ Features and improvements

@@ -4,7 +4,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
-import { reapStaleSidecar, stopChild } from '../src/engines/libtorrent.js';
+import {
+  LibtorrentEngine,
+  reapStaleSidecar,
+  stopChild,
+} from '../src/engines/libtorrent.js';
 
 /**
  * A sidecar that outlives the node that started it.
@@ -116,6 +120,48 @@ describe('a sidecar left behind by a previous run', () => {
       String(process.pid),
     );
     assert.equal(await reapStaleSidecar(resumeDir), false);
+  });
+
+  it('is not mistaken for the replacement when that is given its pid', async (t) => {
+    // Pids restart with the machine, so after a reboot the new sidecar can be
+    // given the very number the old one recorded.
+    if (process.platform !== 'linux') return t.skip('needs /proc');
+    const resumeDir = await fs.mkdtemp(path.join(workspace, 'resume-'));
+    const pidFile = path.join(resumeDir, 'sidecar.pid');
+    const started = path.join(resumeDir, 'started');
+    const script = path.join(workspace, 'libtorrent_sidecar_reused.py');
+    await fs.writeFile(
+      script,
+      [
+        'import json, os, sys, time',
+        `open(${JSON.stringify(started)}, "w").write(str(os.getpid()))`,
+        'time.sleep(1.5)',
+        'print(json.dumps({"event": "ready", "libtorrent": "test"}), flush=True)',
+        'for line in sys.stdin:',
+        '    request = json.loads(line)',
+        '    print(json.dumps({"id": request["id"], "ok": True, "result": []}), flush=True)',
+      ].join('\n'),
+    );
+    await fs.writeFile(pidFile, '99999999');
+
+    // A slow read of the record, which by then names the new sidecar if one
+    // has been started already.
+    const readFile = fs.readFile;
+    t.mock.method(fs, 'readFile', async (file, ...rest) => {
+      if (file !== pidFile) return readFile(file, ...rest);
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      return readFile(started, 'utf8').catch(() => readFile(file, ...rest));
+    });
+
+    const engine = new LibtorrentEngine({
+      savePath: workspace,
+      resumeDir,
+      script,
+      startTimeoutMs: 15000,
+    });
+    await engine.connect();
+    assert.deepEqual(await engine.list(), []);
+    await engine.destroy().catch(() => {});
   });
 
   it('does nothing when there is no record of one', async () => {
